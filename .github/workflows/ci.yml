@@ -22,5 +22,5 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
-      - run: pip install -e .[test]
+      - run: pip install -e .[test,gpu]
       - run: pytest

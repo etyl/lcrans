@@ -20,6 +20,7 @@ KEY = {"tune": 1, "gpu": "GPU", "sms": 4, "cpu": "CPU", "cpus": 8, "threads": 8,
 def fresh(monkeypatch, tmp_path):
     """Tuning on, an empty cache in ``tmp_path``, a fake device, key and
     probe (``calls`` counts the probes)."""
+    pytest.importorskip("triton")  # steps() skips the probe without it
     calls = []
     monkeypatch.setenv("LCRANS_TUNE", "1")
     monkeypatch.setenv("LCRANS_CACHE_DIR", str(tmp_path))

@@ -4,6 +4,8 @@ Width-1 streams must decode exactly on both backends, be byte-identical
 between them, carry their width in the header, and leave width-32 streams
 (the default) byte for byte as they were."""
 
+from importlib.util import find_spec
+
 import numpy as np
 import pytest
 
@@ -13,6 +15,7 @@ from lcrans.format import (BLOCK, MIN_LANE_SYMS, WIDE, as_buffer, default_width,
                            write_stream)
 
 torch = pytest.importorskip("torch")
+needs_triton = pytest.mark.skipif(find_spec("triton") is None, reason="needs triton")
 DEV = "cuda" if torch.cuda.is_available() else "cpu"  # cpu: Triton interpreter (conftest)
 M = laplace(scale_grid(0.1, 64.0, 48), precision=16)
 
@@ -36,6 +39,7 @@ def _decode(data, idx, backend):
 
 @pytest.mark.parametrize("n,lanes", [(40, 2), (1000, 31), (1000, 33), (5000, 64), (20000, 777), (300, 300)])
 @pytest.mark.parametrize("enc_backend", ["numba", "triton"])
+@needs_triton
 def test_width1_round_trip_and_backends_agree(n, lanes, enc_backend):
     sym, idx = _data(n, n + lanes)
     data = encode(sym, idx, M, lanes=lanes, width=1, backend=enc_backend)
@@ -160,6 +164,7 @@ def test_width1_costs_one_word_count_per_lane():
 
 
 @pytest.mark.parametrize("backend", ["numba", "triton"])
+@needs_triton
 def test_width1_multi_part_partial_decode(backend):
     """Parts not aligned to the lane count, decoded one at a time."""
     parts = [_data(n, 10 + n, esc=1) for n in (1, 517, 64, 3001, 2)]
