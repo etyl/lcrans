@@ -11,8 +11,8 @@ only, so coded probabilities are identical on every platform and device.
 ## Install
 
 ```
-pip install "lcrans @ git+ssh://git@github.com/etyl/lcrans.git"          # CPU
-pip install "lcrans[gpu] @ git+ssh://git@github.com/etyl/lcrans.git"     # + torch, Triton
+pip install "lcrans @ git+https://github.com/etyl/lcrans.git"          # CPU
+pip install "lcrans[gpu] @ git+https://github.com/etyl/lcrans.git"     # + torch, Triton
 ```
 
 ## Quickstart
