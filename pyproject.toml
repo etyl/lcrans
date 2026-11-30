@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lcrans"
+version = "0.1.0"
+description = "Interleaved rANS for learned compression: numba CPU and Triton GPU backends with interchangeable streams."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = ["numpy", "numba"]
+
+[project.optional-dependencies]
+gpu = ["torch", "triton; platform_system == 'Linux'", "triton-windows; platform_system == 'Windows'"]
+test = ["pytest", "ruff", "torch", "torch_ans", "constriction"]
+
+[tool.setuptools.packages.find]
+include = ["lcrans*"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E9", "F"]
+
+[tool.pytest.ini_options]
+markers = ["slow: larger round trips"]
