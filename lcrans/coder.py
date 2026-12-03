@@ -14,6 +14,7 @@ from . import cpu
 from .format import (BLOCK, COST_FRAC, MAX_LANES, as_buffer, check_width, default_lanes, default_width,
                      read_stream_width, write_stream)
 from .model import INT32_MAX, INT32_MIN, Model
+from .split import Split
 
 _BACKENDS = ("auto", "numba", "triton")
 _I32 = np.dtype(np.int32)
@@ -187,8 +188,10 @@ class Encoder:
         Without ``copy``, int32 inputs are not copied: leave them unchanged until the last
         `finish` coding them returns, or the stream is silently wrong.
         With ``copy``, they may be overwritten once this returns (on device: from the current
-        stream). All models of a stream must share one precision."""
-        if not isinstance(model, Model):
+        stream). All models of a stream must share one precision.
+        A `Split` part is held as is and coded at `finish` as its high parts, then its low bits
+        unless no row needs any."""
+        if not isinstance(model, (Model, Split)):
             raise TypeError("model must be an lcrans.Model")
         if self._parts and model.precision != self._parts[0][2].precision:
             raise ValueError("all models of a stream must share one precision")
@@ -227,6 +230,8 @@ class Encoder:
                 for a in (s, i):
                     if _on_cuda(a):
                         a.record_stream(torch.cuda.current_stream(a.device))
+        if any(isinstance(m, Split) for _, _, m in self._parts):
+            self._parts = _expand(self._parts)
         parts = self._parts
         n = sum(int(s.shape[0]) for s, _, _ in parts)
         if n == 0:
@@ -282,6 +287,34 @@ class Encoder:
         return write_stream(lanes, block_words, esc, words, heads, width, blob)
 
 
+def _expand(parts: list) -> list:
+    """`Split` parts as their high parts and (if any row needs them) low bits: one host sync
+    per device of the low bits' flags."""
+    out, wide = [], []
+    for s, i, m in parts:
+        if not isinstance(m, Split):
+            out.append((s, i, m))
+            continue
+        t, r = m.parts(i)
+        high, low = m.split(s, r)
+        out.append((_as32(high), _as32(t), m.base))
+        if r.shape[0]:
+            out.append((_as32(low), _as32(r), m.uniform))
+            wide.append((len(out) - 1, r.max() > 0))
+    by_dev: dict = {}
+    for j, w in wide:
+        by_dev.setdefault(w.device if _is_torch(w) else None, []).append((j, w))
+    drop = set()
+    for dev, jw in by_dev.items():
+        ws = _torch().stack([w for _, w in jw]).tolist() if dev is not None else [w for _, w in jw]
+        drop.update(j for (j, _), w in zip(jw, ws) if not w)
+    return [p for j, p in enumerate(out) if j not in drop]
+
+
+def _as32(a):
+    return a.to(_torch().int32) if _is_torch(a) else a.astype(np.int32)
+
+
 class Decoder:
     """Decodes a stream part by part, in the order the parts were added."""
 
@@ -303,6 +336,7 @@ class Decoder:
         self._gpu = False
         self._precision = None
         self._ok = None
+        self._bad: list = []  # out-of-int32 counts of Split parts
 
     @property
     def on_gpu(self) -> bool:
@@ -340,6 +374,13 @@ class Decoder:
 
     def decode(self, indexes, model: Model):
         """Next part's values under rows ``indexes`` of ``model``: int32, like ``indexes``."""
+        if isinstance(model, Split):
+            shape = tuple(indexes.shape) if _is_torch(indexes) else np.shape(indexes)
+            t, r = model.parts(indexes)
+            high = self.decode(t, model.base)
+            k = model.join(high, self.decode(r, model.uniform) if bool(r.any()) else None, r)
+            self._bad.append(((k < INT32_MIN) | (k > INT32_MAX)).sum())  # an escaped high part: corrupt
+            return (k.to(_torch().int32) if _is_torch(k) else k.astype(np.int32)).reshape(shape)
         if not isinstance(model, Model):
             raise TypeError("model must be an lcrans.Model")
         if self._ok is not None:
@@ -417,7 +458,9 @@ class Decoder:
                 if self._dec is None:
                     self._open(None)
                 ok = self._dec.check()
-            self._ok, self._dec = ok, None
+            for b in self._bad:
+                ok = ok & (b == 0)
+            self._ok, self._dec, self._bad = ok, None, []
             self._words = self._esc = self._bw = self._heads = self._one = None
         return self._ok
 

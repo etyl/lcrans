@@ -573,14 +573,21 @@ def laplace(scales, *, precision: int = 24, max_symbols: int = 1 << 16) -> Model
 
 
 def flat_laplace(scales, *, eps=2.0**-16, span=176, min_span: int = 16, precision: int = 24,
-                 max_symbols: int = 1 << 16) -> Model:
+                 max_symbols: int = 1 << 16, octave: int | None = None):
     """Heavy-tailed rows, one per scale ``b``: ``(1 - eps) Laplace(b) + eps uniform``.
 
     Covers ``|v| <= R = floor(span b) + min_span`` (capped as in `laplace`) and the
     escape, which takes the Laplace tail. ``eps`` in [0, 1), ``span`` >= 0. Each slot
     takes at least ``2**-precision``, so ``R`` is also capped to ``2R + 2 <= max(eps, 2**-8)
     2**precision``, though never below the plain `laplace` row's support: at low precision
-    (about P <= 12 with the default ``eps``) that is all it covers, and outliers take the escape."""
+    (about P <= 12 with the default ``eps``) that is all it covers, and outliers take the escape.
+
+    With ``octave`` (``scales`` a geometric grid of ``octave`` rows per doubling, e.g. from
+    `scale_grid`), scales whose capped ``R`` would cover less than ``span b / 2`` are binned
+    instead: a `Split` of the rows below them, so any scale costs ``log2 b + O(1)`` bits."""
+    if octave is not None:
+        return _flat_split(scales, int(octave), dict(eps=eps, span=span, min_span=min_span,
+                                                     precision=precision, max_symbols=max_symbols))
     s = np.asarray(scales, np.float64).ravel()
     p = _check_precision(precision)
     if not len(s) or not np.all(np.isfinite(s)) or np.any(s <= 0):
@@ -611,6 +618,32 @@ def flat_laplace(scales, *, eps=2.0**-16, span=176, min_span: int = 16, precisio
     w = np.concatenate(rows)
     ns = np.array([len(m) - 1 for m in rows], np.int64)
     return _build(w, ns, -(ns // 2), p, scales=s)
+
+
+def _flat_split(scales, octave: int, kw: dict):
+    """`flat_laplace` with ``octave``: rows up to the cap, then a `Split` if scales go past it."""
+    from .split import Split
+
+    s = np.asarray(scales, np.float64).ravel()
+    if not len(s) or not np.all(np.isfinite(s)) or np.any(s <= 0) or np.any(np.diff(s) <= 0):
+        raise ValueError("with octave, scales must be finite, positive and increasing")
+    p = _check_precision(kw["precision"])
+    fn, fd = _fx.ratio(max(kw["eps"], _FLAT_FLOOR))
+    cap = min((int(kw["max_symbols"]) - 1) // 2, ((1 << p) - 2) // 2, max(0, ((fn << p) // fd - 2) // 2))
+    sn, sd = _fx.ratio(kw["span"])
+    n = 0  # rows whose cap covers >= span b / 2
+    while n < len(s):
+        num, den = _fx.ratio(s[n])
+        if sn * num > 2 * cap * sd * den:
+            break
+        n += 1
+    if n == len(s):
+        return flat_laplace(s, **kw)
+    i = np.arange(n, len(s))
+    r = (i - (n - 1) + octave - 1) // octave
+    if octave < 1 or n < octave or not np.allclose(s[i], s[i - octave * r] * 2.0**r, rtol=1e-9, atol=0):
+        raise ValueError(f"scales past row {n - 1} must continue a grid of 1 <= octave <= {n} rows per doubling")
+    return Split(flat_laplace(s[:n], **kw), len(s), octave)
 
 
 def gaussian(scales, *, precision: int = 24, max_symbols: int = 1 << 16) -> Model:

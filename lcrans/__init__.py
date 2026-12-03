@@ -3,11 +3,13 @@
 from .coder import Decoder, Encoder, decode, encode, warmup
 from .format import default_lanes
 from .model import Model, flat_laplace, gaussian, laplace, scale_grid
+from .split import Split
 
 __all__ = [
     "Decoder",
     "Encoder",
     "Model",
+    "Split",
     "decode",
     "default_lanes",
     "encode",

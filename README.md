@@ -55,7 +55,8 @@ end = dec.finish()                  # checks the stream, returns its end offset
 | | |
 |---|---|
 | `laplace(scales)`, `gaussian(scales)` | zero-mean discretized rows, one per scale |
-| `flat_laplace(scales, eps=2**-16)` | Laplace with a small uniform tail, for rare large outliers |
+| `flat_laplace(scales, eps=2**-16, octave=None)` | Laplace with a small uniform tail, for rare large outliers; with `octave`, scales too wide for one row return a `Split` |
+| `Split(base, rows, octave)` | `base` extended to `rows` rows, `octave` per doubling of the scale: a symbol past base codes as its high bits under a base row plus uniform low bits. Takes a `Model`'s place in `Encoder.add` / `Decoder.decode`; `.low`, `.row` per row, `.bits`, `.device_tables` |
 | `Model.from_pmf(pmf, vmin=0, *, nsym=None, escape=0.0, precision=24)` | rows from any weights (numpy or torch) |
 | `Model.from_cdf(cdf, lengths=None, offset=0, *, precision=16, scales=None)` | rows from quantized CDFs, e.g. CompressAI's `_quantized_cdf`, `_cdf_length`, `_offset` |
 | `scale_grid(lo=0.11, hi=256.0, n=64)` | geometric scale grid |
