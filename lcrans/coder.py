@@ -287,28 +287,39 @@ class Encoder:
         return write_stream(lanes, block_words, esc, words, heads, width, blob)
 
 
+def _base_rows(idx, model: Split) -> bool:
+    return not math.prod(idx.shape) or int(idx.max()) <= model.last
+
+
 def _expand(parts: list) -> list:
     """`Split` parts as their high parts and (if any row needs them) low bits: one host sync
     per device of the low bits' flags."""
     out, wide = [], []
-    for s, i, m in parts:
-        if not isinstance(m, Split):
-            out.append((s, i, m))
+    for j in range(len(parts)):
+        s, i, m = parts[j]
+        parts[j] = None
+        if not isinstance(m, Split) or (not _is_torch(i) and _base_rows(i, m)):
+            out.append((s, i, m if isinstance(m, Model) else m.base))
             continue
         t, r = m.parts(i)
+        del i
         high, low = m.split(s, r)
+        del s
         out.append((_as32(high), _as32(t), m.base))
+        del high, t
         if r.shape[0]:
             out.append((_as32(low), _as32(r), m.uniform))
-            wide.append((len(out) - 1, r.max() > 0))
+            if _is_torch(r):
+                wide.append((len(out) - 1, r.max() > 0))
+        del low, r
     by_dev: dict = {}
     for j, w in wide:
-        by_dev.setdefault(w.device if _is_torch(w) else None, []).append((j, w))
+        by_dev.setdefault(w.device, []).append((j, w))
     drop = set()
     for dev, jw in by_dev.items():
-        ws = _torch().stack([w for _, w in jw]).tolist() if dev is not None else [w for _, w in jw]
+        ws = _torch().stack([w for _, w in jw]).tolist()
         drop.update(j for (j, _), w in zip(jw, ws) if not w)
-    return [p for j, p in enumerate(out) if j not in drop]
+    return [p for j, p in enumerate(out) if j not in drop] if drop else out
 
 
 def _as32(a):
@@ -375,7 +386,11 @@ class Decoder:
     def decode(self, indexes, model: Model):
         """Next part's values under rows ``indexes`` of ``model``: int32, like ``indexes``."""
         if isinstance(model, Split):
-            shape = tuple(indexes.shape) if _is_torch(indexes) else np.shape(indexes)
+            if not _is_torch(indexes):
+                indexes = np.asarray(indexes)
+            if _base_rows(indexes, model):
+                return self.decode(indexes, model.base)
+            shape = tuple(indexes.shape)
             t, r = model.parts(indexes)
             high = self.decode(t, model.base)
             k = model.join(high, self.decode(r, model.uniform) if bool(r.any()) else None, r)
@@ -459,7 +474,7 @@ class Decoder:
                     self._open(None)
                 ok = self._dec.check()
             for b in self._bad:
-                ok = ok & (b == 0)
+                ok = ok & ((b == 0) if _is_torch(b) else bool(b == 0))
             self._ok, self._dec, self._bad = ok, None, []
             self._words = self._esc = self._bw = self._heads = self._one = None
         return self._ok

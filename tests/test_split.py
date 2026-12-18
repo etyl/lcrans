@@ -78,6 +78,11 @@ def test_roundtrip_and_bytes(sp):
             assert type(out) is type(f(idx)) and out.shape == idx.shape
             np.testing.assert_array_equal(np.asarray(out.cpu() if torch is not None and torch.is_tensor(out) else out), k)
         dec.finish()
+    if CUDA:
+        dec = Decoder(data, device="cuda", backend="triton")
+        for k, idx in groups:
+            np.testing.assert_array_equal(dec.decode(idx, sp), k)
+        dec.finish()
 
 
 def test_bits(sp):
