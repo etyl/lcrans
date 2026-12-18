@@ -49,7 +49,7 @@ import pytest
 
 from numba import njit
 
-from lcrans import Decoder, Encoder, decode, encode, laplace, scale_grid
+from lcrans import Decoder, Encoder, StreamsEncoder, decode, encode, laplace, scale_grid
 from lcrans.format import pack_escapes, read_stream
 
 N = 1 << 20
@@ -215,6 +215,27 @@ def test_wide_inputs_peak(model, traced):
     data, peak, _ = traced(lambda: encode(y, idx, model))
     bound = 8 * N + _finish_peak(N, data)
     assert bound <= peak <= bound + 8 * _info(data)[0] + SLACK
+
+
+def test_streams_encoder_peak(model, traced):
+    """8 streams of int16 parts made as they are added: one stream's `Encoder` peak (on the worker), the next
+    stream's held parts (4 B/symbol), the streams so far; not 8 streams' int32 copies."""
+    y, idx = _data(model, N)
+    S, P = N // 8, N // 16
+
+    def parts(n):
+        for a in range(0, n, P):
+            yield y[a : a + P].astype(np.int16), idx[a : a + P].astype(np.int16), model
+
+    def run(enc, n):
+        for p in parts(n):
+            enc.add(*p)
+        return enc.finish()
+
+    one, one_peak, _ = traced(lambda: run(Encoder(), S))
+    out, peak, _ = traced(lambda: run(StreamsEncoder(syms=S), N))
+    assert len(out) == 8 and out[0] == one
+    assert one_peak <= peak <= one_peak + 4 * S + sum(map(len, out)) + SLACK
 
 
 @pytest.mark.parametrize("esc", [0.0, 0.05])

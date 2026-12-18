@@ -42,6 +42,16 @@ step `p div N`. Lanes are grouped in blocks of W lanes, W = 32 or 1 (lane
 word stream.
 The encoder never uses more lanes than symbols (`1 <= N <= n`).
 
+**Streams.** `StreamsEncoder` writes several streams back to back, with
+nothing before, between or after them. Its parts, in `add` order, are cut
+into streams by their symbol counts (a `Split` part counts once, before
+expansion): a stream ends at the first part that brings it to `S = syms`
+symbols or more, so parts are never split (a part of `S` symbols or more
+ends the stream it joins). The last stream holds the parts after the
+last cut: the empty stream `0x00` if they hold no symbols, absent if there
+are none (no parts: no bytes). `S` is not stored: the decoder replays the
+same part sizes with the same `S`. Each stream picks its own `N`.
+
 **Coder.** rANS with a 64-bit state in `[2**32, 2**64)`, 32-bit words, and
 model precision `P` (`1 <= P <= 30`; every model in a stream must share `P`).
 A model row `r` has `nsym[r] >= 0` regular slots for values

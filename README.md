@@ -67,6 +67,8 @@ end = dec.finish()                  # checks the stream, returns its end offset
 | `encode(symbols, indexes, model)`, `decode(data, indexes, model, *, device=None)` | one-part streams |
 | `Encoder(*, backend="auto")` | `.add(symbols, indexes, model, *, copy=False)`, `.finish()` |
 | `Decoder(data, offset=0, *, device=None, backend="auto")` | `.decode(indexes, model)`, `.finish()`, `.close()`, `.on_gpu` |
+| `StreamsEncoder(*, syms, backend="auto")` | `.add(symbols, indexes, model, *, copy=False)`, `.finish()` (the streams, a list of bytes) |
+| `StreamsDecoder(data, offset=0, *, syms, device=None, backend="auto")` | `.decode(indexes, model)`, `.finish()`, `.close()`, `.end` |
 
 Values outside a row's range are escaped: stored as their distance past the
 row's edge in a variable-length (Exp-Golomb) code, so every int32
@@ -76,10 +78,13 @@ For a mean-shifted model, code `round(y - mu)` and add `mu` back.
 ## Things to know
 
 - **Inputs are not copied.** `add` keeps int32 inputs by reference: leave them
-  unchanged until `finish()` returns, or pass `copy=True`.
+  unchanged until `finish()` returns, or pass `copy=True`. `StreamsEncoder.add`
+  keeps them whatever their dtype.
 - **Background encoding.** The host kernels release the GIL: to overlap
   coding with inference, submit `encode` (or `Encoder.finish`) to your own
   `ThreadPoolExecutor`. Threaded kernels run one at a time per process.
+  `StreamsEncoder` does it for you, stream by stream: its memory grows with
+  the output, not the input.
 - **Backends.** `backend="auto"` codes numpy arrays and CPU tensors on the CPU.
   With CUDA inputs it picks the GPU or the host per stream, whichever is
   faster for its lane count; the bytes are the same. `"numba"` and `"triton"`
