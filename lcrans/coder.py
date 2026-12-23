@@ -572,6 +572,7 @@ def warmup(device=None, *, precision=24, tune: bool = True) -> None:
     for p in precs:
         m = laplace(scale_grid(0.5, 8.0, 4), precision=p)
         m1 = Model.from_pmf([1.0], precision=p)
+        sp = Split(m, m.n_rows + 1, 1)
         for n, lanes, width in ((1000, None, None), (1 << 18, None, None), (1 << 18, 64, BLOCK)):
             k = np.arange(n, dtype=np.int64)
             y = ((k * 7919) % 9 - 4).astype(np.int32)
@@ -598,6 +599,9 @@ def warmup(device=None, *, precision=24, tune: bool = True) -> None:
                     dec.decode(i[:1] * 0, m1)
                     dec.finish()
             decode(encode(y, idx, m), idx, m)
+            enc = Encoder(lanes=lanes, backend="numba", width=width)
+            enc.add(y, np.full(n, m.n_rows, np.int32), sp)
+            enc.finish()
     if dev is not None:
         _torch().cuda.synchronize(dev)
         if tune:
