@@ -32,9 +32,9 @@ def _data(sp, n, seed, wide=True):
     return np.clip(k, -(1 << 30), 1 << 30).astype(np.int32), idx.astype(np.int32)
 
 
-def _manual(sp, groups):
+def _manual(sp, groups, **kw):
     """The documented parts: high under base rows, then the low bits if any row is past base."""
-    enc = Encoder()
+    enc = Encoder(**kw)
     for k, idx in groups:
         r = np.asarray(sp.low)[idx]
         v = k.astype(np.int64) + ((1 << r) >> 1)
@@ -83,6 +83,138 @@ def test_roundtrip_and_bytes(sp):
         for k, idx in groups:
             np.testing.assert_array_equal(dec.decode(idx, sp), k)
         dec.finish()
+
+
+def test_prepare_split(sp):
+    """`cpu.prepare_split` is `cpu.prepare` of the documented parts: serial and threaded, extreme symbols, bad
+    rows (counted in each part they are bad in)."""
+    from lcrans import cpu
+
+    lim = np.iinfo(np.int32)
+    past = sp.last + OCT * (sp.uniform.n_rows - 1)  # the last row with low bits a uniform row can hold
+    for n in (1000, cpu._PREPARE_PAR + 3):
+        for bad in ((), (-1, lim.min, sp.n_rows, past, past + 1, past + OCT, 1 << 20, lim.max)):
+            k, idx = _data(sp, n, 6)
+            k[:4] = lim.min, lim.max, lim.max, lim.min
+            idx[:2] = sp.n_rows - 1  # the widest bins
+            k[-1], idx[-1] = lim.max, sp.n_rows - 1  # the last symbol escapes
+            idx[n // 2 : n // 2 + len(bad)] = bad
+            cost, n_bad, esc = cpu.prepare_split([(k, idx, sp)], sp)
+            t, r = sp.parts(idx)
+            high, low = sp.split(k, r)
+            parts = [(high.astype(np.int32), t.astype(np.int32), sp.base), (low.astype(np.int32), r.astype(np.int32), sp.uniform)]
+            want = cpu.prepare(parts, 2 * n)
+            assert n_bad == want[1] == (12 if bad else 0)
+            if not bad:
+                assert cost == want[0] and esc.size > 2 and np.array_equal(esc, want[2])
+
+
+_KW = [{}, {"lanes": 1}, {"lanes": 7}, {"lanes": 96, "width": 1}, {"lanes": 96, "width": 32},
+       pytest.param({"backend": "triton"}, marks=pytest.mark.skipif(not CUDA, reason="needs CUDA"))]
+
+
+@pytest.mark.parametrize("kw", _KW)
+def test_host_parts_bytes(sp, kw):
+    """Host parts are coded in place (`cpu.encode_split`), past the threaded sizes too: the documented parts'
+    bytes, alone, together, with another model's parts (then not in place) and from `StreamsEncoder`."""
+    from lcrans import cpu
+
+    P = cpu._PREPARE_PAR
+    lim = np.iinfo(np.int32)
+    groups = [_data(sp, P + 5, 7), _data(sp, 300, 8), _data(sp, P, 9, wide=False), _data(sp, 2000, 10), _data(sp, 9, 11)]
+    groups[3] = tuple(a.astype(np.int16) for a in groups[3])
+    groups += [(np.array([lim.min], np.int32), np.array([sp.n_rows - 1], np.int32))]  # escapes, alone and last
+    as32 = [(k.astype(np.int32), idx.astype(np.int32)) for k, idx in groups]
+    for sel in ([0, 1, 2, 3, 4, 5], [1], [4], [5], [2, 4]):
+        enc = Encoder(**kw)
+        for j in sel:
+            enc.add(*groups[j], sp)
+        data = enc.finish()
+        assert data == _manual(sp, [as32[j] for j in sel], **kw)
+        assert enc.finish() == data  # the parts are still there
+        dec = Decoder(data)
+        for j in sel:
+            np.testing.assert_array_equal(dec.decode(groups[j][1], sp), groups[j][0])
+        dec.finish()
+    other = lcrans.laplace([1.0, 30.0], precision=sp.precision)
+    enc, ref = Encoder(**kw), Encoder(**kw)
+    enc.add(*groups[0], sp)
+    enc.add(groups[1][0], groups[1][1] % 2, other)
+    r = np.asarray(sp.low)[groups[0][1]]
+    v = groups[0][0].astype(np.int64) + ((1 << r) >> 1)
+    ref.add(v >> r, groups[0][1] - OCT * r, sp.base)
+    ref.add(v & ((1 << r) - 1), r, sp.uniform)
+    ref.add(groups[1][0], groups[1][1] % 2, other)
+    assert enc.finish() == ref.finish()
+    enc = lcrans.StreamsEncoder(syms=P, **kw)
+    for k, idx in groups:
+        enc.add(k, idx, sp)
+    assert enc.finish() == [_manual(sp, g, **kw) for g in (as32[:1], as32[1:3], as32[3:])]
+
+
+def test_in_place_or_not(sp, monkeypatch):
+    """Which streams `cpu.encode_split` codes: host parts of one `Split` (and its base) with a row past base. Not
+    another model's, not a subclass's (its own `split` holds), not torch parts."""
+    from lcrans import cpu
+
+    calls = []
+    real = cpu.encode_split
+    monkeypatch.setattr(cpu, "encode_split", lambda *a: calls.append(len(a[0])) or real(*a))
+
+    def code(*parts):
+        del calls[:]
+        enc = Encoder()
+        for part in parts:
+            enc.add(*part)
+        return enc.finish()
+
+    k, idx = _data(sp, 4000, 13)
+    narrow = np.minimum(idx, sp.last)
+    data = code((k, idx, sp), (k, narrow, sp.base), (k, narrow, sp))
+    assert calls == [3] and data == _manual(sp, [(k, idx), (k, narrow), (k, narrow)])
+    assert code((k, narrow, sp), (k, narrow, sp.base)) == _manual(sp, [(k, narrow)] * 2) and not calls
+    twin = Split(sp.base, sp.n_rows, OCT)
+    assert code((k, idx, sp), (k, idx, twin)) == _manual(sp, [(k, idx)] * 2) and not calls
+    if torch is not None:
+        assert code((torch.from_numpy(k), torch.from_numpy(idx), sp)) == _manual(sp, [(k, idx)]) and not calls
+
+    class Floor(Split):  # no rounding offset
+        def split(self, symbols, r):
+            v = np.asarray(symbols).astype(np.int64)
+            return v >> r, v & ((1 << r) - 1)
+
+        def join(self, high, low, r):
+            return (np.asarray(high).astype(np.int64) << r) + (0 if low is None else low)
+
+    fl = Floor(sp.base, sp.n_rows, OCT)
+    data = code((k, idx, fl))
+    r = np.asarray(fl.low)[idx]
+    ref = Encoder()
+    ref.add(k.astype(np.int64) >> r, idx - OCT * r, fl.base)
+    ref.add(k & ((1 << r) - 1), r, fl.uniform)
+    assert data == ref.finish() and not calls
+    np.testing.assert_array_equal(lcrans.decode(data, idx, fl), k)
+
+
+@pytest.mark.skipif(torch is None, reason="needs torch")
+def test_host_parts_bad_rows(sp):
+    """Bad rows are counted as for torch inputs (coded through `Split.parts`), whatever else the stream holds."""
+    from lcrans import cpu
+
+    for n in (500, cpu._PREPARE_PAR + 5):
+        k, idx = _data(sp, n, 12)
+        idx[5], idx[77], idx[-1] = -3, sp.n_rows, sp.n_rows + 50 * OCT  # the last one's low bits have no row either
+        for wide in (True, False):
+            i = idx if wide else np.minimum(idx, sp.last)
+            errs = []
+            for f in (lambda a: a, torch.from_numpy):
+                enc = Encoder(backend="numba")
+                enc.add(f(k), f(i), sp)
+                enc.add(f(k[:9]), f(np.abs(i[:9])), sp)
+                with pytest.raises(ValueError, match="out of range") as e:
+                    enc.finish()
+                errs.append(str(e.value))
+            assert errs[0] == errs[1] and errs[0].startswith("4 " if wide else "1 ")
 
 
 def test_bits(sp):

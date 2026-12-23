@@ -159,6 +159,61 @@ def _prepare(sym, row, cdf, cost, start, vmin, nsym, cf):
 _prepare_par, _prepare_ser = _variants(_prepare)
 
 
+def _prepare_wide(sym, row, cost, start, vmin, nsym, low, last, octave, ucost, ustart, n_low):
+    """`_prepare` (no slots) of the two parts a `Split` makes of ``sym`` under its rows ``row``, the high parts then
+    the low bits: tables per split row over the base's ``cost``; ``ucost``, ``ustart``: the ``n_low`` uniform
+    rows'. Low bits never escape; a bad row counts in each part it is bad in."""
+    n = sym.size
+    n_rows = low.size
+    n_chunks = (n + _CHUNK - 1) // _CHUNK
+    csum = np.zeros(n_chunks, np.int64)
+    nbad = np.zeros(n_chunks, np.int64)
+    nesc = np.zeros(n_chunks, np.int64)
+    for k in prange(n_chunks):
+        cs = 0
+        bd = 0
+        es = 0
+        for i in range(k * _CHUNK, min(n, (k + 1) * _CHUNK)):
+            r = np.int64(row[i])
+            if r < 0 or r >= n_rows:
+                bd += 1  # the high part's base row is -1
+                if (r - last + octave - 1) // octave >= n_low:  # the low bits' row, as `Split.parts` counts it
+                    bd += 1
+                continue
+            lw = low[r]
+            v = np.int64(sym[i]) + ((np.int64(1) << lw) >> 1)
+            s = (v >> lw) - vmin[r]
+            if s < 0 or s >= nsym[r]:
+                s = nsym[r]
+                es += 1
+            cs += cost[start[r] + s] + ucost[ustart[lw] + (v & ((np.int64(1) << lw) - 1))]
+        csum[k] = cs
+        nbad[k] = bd
+        nesc[k] = es
+    offs = np.zeros(n_chunks + 1, np.int64)
+    for k in range(n_chunks):
+        offs[k + 1] = offs[k] + nesc[k]
+    escapes = np.empty(offs[n_chunks], np.int64)
+    if offs[n_chunks]:
+        for k in prange(n_chunks):
+            if nesc[k] == 0:
+                continue
+            o = offs[k]
+            for i in range(k * _CHUNK, min(n, (k + 1) * _CHUNK)):
+                r = np.int64(row[i])
+                if r < 0 or r >= n_rows:
+                    continue
+                lw = low[r]
+                s = ((np.int64(sym[i]) + ((np.int64(1) << lw) >> 1)) >> lw) - vmin[r]
+                if s < 0 or s >= nsym[r]:
+                    escapes[o] = s if s < 0 else s - nsym[r]
+                    o += 1
+    return csum.sum(), nbad.sum(), escapes
+
+
+_prepare_wide_par, _prepare_wide_ser = _variants(_prepare_wide)
+
+
 def _pack_chunks(t, C):
     """`format._pack_escapes` of ``t`` by tasks of ``C`` offsets: each codes its offsets into
     a region of its own, from the bit where they start; regions are copied into place but for
@@ -232,6 +287,24 @@ def prepare(parts, n: int, slots: bool = True) -> tuple[int, int, np.ndarray, np
         cost, bad, o = cost + int(cs), bad + int(bd), o + k
         escapes.append(esc)
     return cost, bad, np.concatenate(escapes), cf if slots else None
+
+
+def prepare_split(parts, split) -> tuple[int, int, np.ndarray]:
+    """`prepare`'s ``(cost_fp_sum, n_bad_rows, escapes)`` of host int32 ``parts`` under ``split.base`` or under
+    ``split``, the latter standing for their high parts then their low bits (see `encode_split`)."""
+    u = split.uniform
+    cost = bad = 0
+    escapes = []
+    for sym, row, m in parts:
+        if m is split:
+            kernel = _prepare_wide_par if sym.size >= _PREPARE_PAR else _prepare_wide_ser
+            cs, bd, esc = kernel(sym, row, split.cost, split.start, split.vmin, split.nsym, split.low, split.last,
+                                 split.octave, u.cost, u.start, u.n_rows)
+        else:
+            cs, bd, esc, _ = prepare([(sym, row, m)], sym.size, slots=False)
+        cost, bad = cost + int(cs), bad + int(bd)
+        escapes.append(esc)
+    return cost, bad, np.concatenate(escapes)
 
 
 def _encode(cf, n_lanes, precision, per_task, W, x0):
@@ -407,6 +480,107 @@ def encode_parts(parts, N: int, precision: int, width: int = BLOCK,
     # `parts` keeps the arrays alive through the call
     return kernel(_addresses([p[0] for p in parts]), _addresses([p[1] for p in parts]), offs,
                   m.cdf, m.start, m.vmin, m.nsym, N, int(precision), per, W, np.uint64(x0))
+
+
+def _encode_split(sym_at, row_at, offs, lowbits, cdf, start, vmin, nsym, low, ucdf, ustart, n_lanes, precision,
+                  per_task, W, x0):
+    """`_encode_parts` under split rows (tables per split row over the base's ``cdf``): part ``q`` codes its
+    symbols' high parts or, with ``lowbits[q]``, their low bits under the uniform rows of ``ucdf``, ``ustart``.
+
+    Must visit symbols in `_encode`'s order so the words are identical."""
+    n = offs[-1]
+    steps = (n + n_lanes - 1) // n_lanes
+    n_blocks = (n_lanes + W - 1) // W
+    buf = np.empty(n_lanes * steps, np.uint32)
+    heads = np.empty(n_lanes, np.uint64)
+    first = np.empty(n_blocks, np.int64)
+    p_bits = np.uint64(precision)
+    renorm = np.uint64(64 - precision)
+    for k in prange((n_blocks + per_task - 1) // per_task):
+        g0 = k * per_task
+        g1 = min(n_blocks, g0 + per_task)
+        j0 = g0 * W
+        j1 = min(n_lanes, g1 * W)
+        x = np.full(j1 - j0, _LOWER, np.uint64)
+        if j0 == 0:
+            x[0] = x0
+        wp = np.empty(g1 - g0, np.int64)
+        for g in range(g0, g1):
+            wp[g - g0] = min(n_lanes, (g + 1) * W) * steps
+        for q in range(offs.size - 2, -1, -1):
+            a = offs[q]
+            b = offs[q + 1]
+            if a == b:
+                continue
+            sa = numba.carray(_i32_ptr(sym_at[q]), b - a)
+            ra = numba.carray(_i32_ptr(row_at[q]), b - a)
+            lb = lowbits[q]
+            for t in range((b - 1) // n_lanes, a // n_lanes - 1, -1):
+                pb = t * n_lanes
+                for j in range(min(j1, b - pb) - 1, max(j0, a - pb) - 1, -1):
+                    i = pb + j - a
+                    r = ra[i]
+                    lw = low[r]
+                    v = np.int64(sa[i]) + ((np.int64(1) << lw) >> 1)
+                    if lb:
+                        st = ustart[lw]
+                        s = v & ((np.int64(1) << lw) - 1)
+                        c = np.uint64(ucdf[st + s])
+                        f = np.uint64(ucdf[st + s + 1]) - c
+                    else:
+                        st = start[r]
+                        s = (v >> lw) - vmin[r]
+                        if s < 0 or s >= nsym[r]:
+                            s = nsym[r]
+                        c = np.uint64(cdf[st + s])
+                        f = np.uint64(cdf[st + s + 1]) - c
+                    xi = x[j - j0]
+                    if (xi >> renorm) >= f:
+                        g = j // W - g0
+                        w = wp[g] - 1
+                        buf[w] = np.uint32(xi & _LO32)
+                        wp[g] = w
+                        xi = xi >> _U32
+                    qq = xi // f
+                    x[j - j0] = (qq << p_bits) + (xi - qq * f) + c
+        heads[j0:j1] = x
+        first[g0:g1] = wp
+    lens = np.empty(n_blocks, np.int64)
+    dst = np.zeros(n_blocks + 1, np.int64)
+    for g in range(n_blocks):
+        lens[g] = min(n_lanes, (g + 1) * W) * steps - first[g]
+        dst[g + 1] = dst[g] + lens[g]
+    words = np.empty(dst[n_blocks], np.uint32)
+    for g in prange(n_blocks):
+        words[dst[g] : dst[g + 1]] = buf[first[g] : first[g] + lens[g]]
+    return words, lens, heads
+
+
+_encode_split_par, _encode_split_ser = _variants(_encode_split)
+
+
+def encode_split(parts, split, N: int, precision: int, width: int = BLOCK,
+                 x0: int = LOWER) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """`encode` of ``parts`` [(int32 sym, int32 row, model)], rows in range: those under ``split.base`` as they
+    are, those under ``split`` as their high parts then their low bits (`Split.split`), read in place."""
+    syms, rows, sizes, lowbits = [], [], [], []
+    for sym, row, m in parts:
+        for lb in (0, 1) if m is split else (0,):
+            syms.append(sym)
+            rows.append(row)
+            sizes.append(int(sym.size))
+            lowbits.append(lb)
+    n, N = sum(sizes), int(N)
+    if not 1 <= N <= n:
+        raise ValueError("need 1 <= lanes <= symbols")
+    offs = np.array([0, *itertools.accumulate(sizes)], np.int64)
+    u = split.uniform
+    W = int(width)
+    serial, per = _split(n, -(-N // W), N)
+    kernel = _encode_split_ser if serial else _encode_split_par
+    # `parts` keeps the arrays alive through the call
+    return kernel(_addresses(syms), _addresses(rows), offs, np.array(lowbits, np.uint8), split.base.cdf, split.start,
+                  split.vmin, split.nsym, split.low, u.cdf, u.start, N, int(precision), per, W, np.uint64(x0))
 
 
 def _decode(words, gend, rpos, x, err, row, cdf, start, vmin, nsym, lut, precision, lut_bits, n_lanes, pos0, out, mark, per_task, W):

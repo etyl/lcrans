@@ -622,3 +622,18 @@ def test_warmup_cpu():
 
     lcrans.warmup(precision=(12, 24))
     lcrans.warmup("cpu")  # not CUDA: the host kernels only
+
+
+def test_warmup_runs_split_kernels(monkeypatch):
+    names = ["_prepare_wide_ser", "_prepare_wide_par", "_encode_split_ser"]
+    if cpu.THREADS > 1:
+        names.append("_encode_split_par")
+    ran = set()
+    for name in names:
+        def spy(*args, name=name, kernel=getattr(cpu, name)):
+            ran.add(name)
+            return kernel(*args)
+
+        monkeypatch.setattr(cpu, name, spy)
+    lcrans.warmup()
+    assert ran == set(names)

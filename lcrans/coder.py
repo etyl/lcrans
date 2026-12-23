@@ -230,10 +230,15 @@ class Encoder:
                 for a in (s, i):
                     if _on_cuda(a):
                         a.record_stream(torch.cuda.current_stream(a.device))
+        split = None  # the `Split` whose parts the host codes in place
         if any(isinstance(m, Split) for _, _, m in self._parts):
-            self._parts = _expand(self._parts)
+            if self.backend != "triton":
+                split = _in_place(self._parts)
+            self._parts = _expand(self._parts, split)
+            if not any(m is split for _, _, m in self._parts):
+                split = None
         parts = self._parts
-        n = sum(int(s.shape[0]) for s, _, _ in parts)
+        n = sum(int(s.shape[0]) * (2 if m is split else 1) for s, _, m in parts)
         if n == 0:
             return write_stream(0, None, None, None, None)
         if self._oob:
@@ -247,7 +252,7 @@ class Encoder:
             gpu_dev = None
         elif self.backend == "triton" and gpu_dev is None:
             gpu_dev = _triton_device()
-        if _FAST and gpu_dev is None and len(parts) == 1 and _one_lane(n, self.lanes):
+        if _FAST and gpu_dev is None and split is None and len(parts) == 1 and _one_lane(n, self.lanes):
             sym, idx, m = parts[0]
             if not _is_torch(sym) and not _is_torch(idx):
                 data = _encode_one(sym, idx, m)
@@ -268,7 +273,10 @@ class Encoder:
 
         parts = [(conv(s), conv(i), m) for s, i, m in parts]
         fused = be is cpu and all(m is parts[0][2] for _, _, m in parts)
-        cost, bad, esc, cf = be.prepare(parts, n, slots=not fused) if be is cpu else be.prepare(parts, n)
+        if split is not None:
+            cost, bad, esc = cpu.prepare_split(parts, split)
+        else:
+            cost, bad, esc, cf = be.prepare(parts, n, slots=not fused) if be is cpu else be.prepare(parts, n)
         if bad:
             raise ValueError(f"{bad} indexes are out of range of their model")
         blob, x0 = cpu.pack_escapes(esc)  # lane 0 starts at x0: its CRC
@@ -280,7 +288,9 @@ class Encoder:
         width = BLOCK if lanes == 1 else self.width or default_width(lanes)
         if gpu_dev is not None and self.backend == "auto" and on_host(lanes, width, False, device=gpu_dev):
             be, cf = cpu, _fetch(cf)
-        if fused:
+        if split is not None:
+            words, block_words, heads = cpu.encode_split(parts, split, lanes, split.precision, width, x0)
+        elif fused:
             words, block_words, heads = cpu.encode_parts(parts, lanes, parts[0][2].precision, width, x0)
         else:
             words, block_words, heads = be.encode(cf, lanes, parts[0][2].precision, width, x0)
@@ -291,15 +301,26 @@ def _base_rows(idx, model: Split) -> bool:
     return not math.prod(idx.shape) or int(idx.max()) <= model.last
 
 
-def _expand(parts: list) -> list:
+def _in_place(parts: list) -> Split | None:
+    """The `Split` that all ``parts``, host int32, are coded under (it or its base), if any."""
+    split = next(m for _, _, m in parts if isinstance(m, Split))
+    if type(split) is Split and all((m is split or m is split.base) and _host32(s) and _host32(i) for s, i, m in parts):
+        return split
+    return None
+
+
+def _expand(parts: list, keep: Split | None = None) -> list:
     """`Split` parts as their high parts and (if any row needs them) low bits: one host sync
-    per device of the low bits' flags."""
+    per device of the low bits' flags. Parts of ``keep`` with low bits stay as they are."""
     out, wide = [], []
     for j in range(len(parts)):
         s, i, m = parts[j]
         parts[j] = None
         if not isinstance(m, Split) or (not _is_torch(i) and _base_rows(i, m)):
             out.append((s, i, m if isinstance(m, Model) else m.base))
+            continue
+        if m is keep:
+            out.append((s, i, m))
             continue
         t, r = m.parts(i)
         del i
@@ -324,6 +345,10 @@ def _expand(parts: list) -> list:
 
 def _as32(a):
     return a.to(_torch().int32) if _is_torch(a) else a.astype(np.int32)
+
+
+def _host32(a) -> bool:
+    return type(a) is np.ndarray and a.dtype == np.int32 and a.ndim == 1 and a.flags.c_contiguous
 
 
 class Decoder:
@@ -547,6 +572,7 @@ def warmup(device=None, *, precision=24, tune: bool = True) -> None:
     for p in precs:
         m = laplace(scale_grid(0.5, 8.0, 4), precision=p)
         m1 = Model.from_pmf([1.0], precision=p)
+        sp = Split(m, m.n_rows + 1, 1)
         for n, lanes, width in ((1000, None, None), (1 << 18, None, None), (1 << 18, 64, BLOCK)):
             k = np.arange(n, dtype=np.int64)
             y = ((k * 7919) % 9 - 4).astype(np.int32)
@@ -573,6 +599,9 @@ def warmup(device=None, *, precision=24, tune: bool = True) -> None:
                     dec.decode(i[:1] * 0, m1)
                     dec.finish()
             decode(encode(y, idx, m), idx, m)
+            enc = Encoder(lanes=lanes, backend="numba", width=width)
+            enc.add(y, np.full(n, m.n_rows, np.int32), sp)
+            enc.finish()
     if dev is not None:
         _torch().cuda.synchronize(dev)
         if tune:
